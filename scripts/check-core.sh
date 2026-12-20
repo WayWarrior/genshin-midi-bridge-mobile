@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 APP_TEST_DIR="$PWD/app/build/core-checks"
 mkdir -p "$APP_TEST_DIR"
-APP_SOURCES=(app/src/main/java/com/junliang/midibridge/{MidiParser,NoteMap,WavData,ForegroundResolver,GridCalibration,AudioCommandQueue,AudioBufferPlan,AudioMixer,SmfFile,MidiScore,MidiFileOptions,FileAudioSequence,FileTapPlan,GestureTimeline,HoldMotion,GestureDispatchGuard,LiveTouchState,LiveTouchPlan,LivePointerBudget,LiveTouchSlots,TouchReuseScenario,TouchProbeTrace,OverlayPlacement,RecordedGesture,TouchRecoveryState,SparkCycle}.java app/src/test/java/com/junliang/midibridge/{CoreChecks,ForegroundChecks,GridChecks,SampleChecks,AudioChecks,MidiFileChecks,FileOptionsChecks,FileTimingChecks,TouchPlaybackChecks,LiveTouchChecks,LivePointerChecks,TouchReuseChecks,OverlayChecks,RecoveryChecks,SparkCycleChecks}.java)
+APP_SOURCES=(app/src/main/java/com/junliang/midibridge/{MidiParser,NoteMap,WavData,ForegroundResolver,GridCalibration,AudioCommandQueue,AudioBufferPlan,AudioMixer,SmfFile,MidiScore,MidiFileOptions,FileAudioSequence,FileTapPlan,GestureTimeline,HoldMotion,GestureDispatchGuard,LiveTouchState,LiveTouchPlan,LivePointerBudget,LiveTouchSlots,TouchReuseScenario,TouchProbeTrace,OverlayPlacement,RecordedGesture,TouchRecoveryState,SparkCycle,BridgeLog,LiveMode}.java app/src/test/java/com/junliang/midibridge/{CoreChecks,ForegroundChecks,GridChecks,SampleChecks,AudioChecks,MidiFileChecks,FileOptionsChecks,FileTimingChecks,TouchPlaybackChecks,LiveTouchChecks,LivePointerChecks,TouchReuseChecks,OverlayChecks,RecoveryChecks,SparkCycleChecks,DiagnosticChecks}.java)
 if [[ -n "${ECJ_JAR:-}" ]]; then
  java -jar "$ECJ_JAR" -8 -proc:none -d "$APP_TEST_DIR" "${APP_SOURCES[@]}"
 else
@@ -24,3 +24,4 @@ java -cp "$APP_TEST_DIR" com.junliang.midibridge.TouchReuseChecks
 java -cp "$APP_TEST_DIR" com.junliang.midibridge.OverlayChecks
 java -cp "$APP_TEST_DIR" com.junliang.midibridge.RecoveryChecks
 java -cp "$APP_TEST_DIR" com.junliang.midibridge.SparkCycleChecks
+java -cp "$APP_TEST_DIR" com.junliang.midibridge.DiagnosticChecks

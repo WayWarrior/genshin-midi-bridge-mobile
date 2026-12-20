@@ -8,6 +8,8 @@ import android.view.*;
 import android.view.accessibility.*;
 import android.widget.*;
 import java.util.*;
+import static com.junliang.midibridge.BridgeLog.LOG;
+import static com.junliang.midibridge.BridgeLog.Count.*;
 public final class TouchService extends AccessibilityService {
  public static volatile TouchService instance;
  public volatile boolean armed;
@@ -18,6 +20,45 @@ public final class TouchService extends AccessibilityService {
  private final Handler main=new Handler(Looper.getMainLooper());
  private final ArrayDeque<Hit> pending=new ArrayDeque<>();
  private boolean busy;private int epoch;
+ private final GestureDispatchGuard tapGuard=new GestureDispatchGuard();
+ private final Runnable tapWatchdog=this::checkTapTimeout;
+ private int tapHits;
+ private LiveMode liveMode=LiveMode.COMPAT;
+ private String windowTags="未查询";
+ private long lastContinuationNotice;
+ private int logPackets;
+ private void deactivated(String reason){
+  if(armed)LOG.stop(reason);
+  armed=false;
+ }
+ private String screenInfo(){
+  android.content.SharedPreferences p=Config.prefs(this);
+  return "屏幕="+width+"x"+height+" 已保存="+p.getInt("width",0)+"x"+p.getInt("height",0)
+   +" 校准有效="+Config.calibrated(this,width,height);
+ }
+ private String windowInfo(){
+  String custom=Config.prefs(this).getString("package","").trim();
+  return "目标="+(custom.isEmpty()?"默认":BridgeLog.packageTag(custom,custom))
+   +" 前台="+BridgeLog.packageTag(foreground,custom)+" 匹配="+Config.target(this,foreground)
+   +" 事件="+BridgeLog.packageTag(eventPackage,custom)+" "+windowTags;
+ }
+ private void blocked(String why,String hint){
+  status=hint;LOG.refused(why);toast(hint);
+ }
+ private String tracePacket(String path,int hits,int pointers){
+  if(hits==0&&SystemClock.uptimeMillis()-lastContinuationNotice<3000)return null;
+  if(hits==0)lastContinuationNotice=SystemClock.uptimeMillis();
+  int packet=++logPackets;
+  if(packet>6&&packet%64!=0)return null;
+  return path+" #"+packet+" 起音="+hits+" 轨迹="+pointers;
+ }
+ private void accepted(String trace,int hits){
+  LOG.add(SUBMITTED,hits);if(trace!=null)LOG.event(trace+" 系统已接收");
+ }
+ private void completed(String trace,int hits,long start){
+  LOG.count(COMPLETE);LOG.add(DONE,hits);
+  if(trace!=null)LOG.event(trace+" 系统完成 用时="+(SystemClock.uptimeMillis()-start)+"ms");
+ }
  private WindowManager wm;private View calibration;private FloatingControls controls;private boolean closing;
  private int width,height;private GameMuteController gameMute;
  private String eventPackage="",foreground="",lastDiagnostic="";private int eventWindow=-1;
@@ -26,7 +67,7 @@ public final class TouchService extends AccessibilityService {
  private final HashMap<Integer,LiveGestureBatch.Held> liveHeld=new HashMap<>();
  private final GestureDispatchGuard liveGuard=new GestureDispatchGuard();
  private final LivePointerBudget liveBudget=new LivePointerBudget();
- private final LiveTouchSlots liveSlots=new LiveTouchSlots();private boolean liveReuseSession;
+ private final LiveTouchSlots liveSlots=new LiveTouchSlots();
  private TouchReuseTest reuseTest;private boolean reusePreparing;private long reusePrepareDeadline;
  private final Runnable reusePreparation=this::prepareReuseTest;
  private final Runnable liveNext=this::dispatchLive,liveWatchdog=this::checkLiveTimeout;
@@ -47,21 +88,21 @@ public final class TouchService extends AccessibilityService {
   else if(liveKeys.hasWork()||liveGuard.busy()||!liveHeld.isEmpty())problem="先松开 MIDI 键盘或关闭实时映射，再播放文件";
   else if(busy||fileBusy||releaseDeferred||releaseOverlay!=null)problem="上一组触控尚在释放，稍后再播放";
   else if(!inGame())problem=detectionHint();else if(!Config.calibrated(this,width,height))problem="先在当前横屏尺寸完成琴键校准";else if(!avoidBallKeys())problem="请先把悬浮球拖离琴键";
-  if(problem!=null){status=problem;if(explain)toast(problem);return false;}return true;
+  if(problem!=null){LOG.event("文件触控未就绪 "+(problem.startsWith("未识别")?"前台不符":problem)+" "+windowInfo());status=problem;if(explain)toast(problem);return false;}return true;
  }
  public void startFile(MidiScore score,long origin,long resume){
-  armed=false;clearOnMain();if(controls!=null)controls.setActive(true);fileOrigin=origin;fileWidth=width;fileHeight=height;fileTaps=new FileTapPlan(score.taps,resume);maxFileLateMs=0;fileActive=true;status="MIDI琴类点按倒计时";
+  deactivated("切换文件演奏");clearOnMain();logPackets=0;LOG.event("游戏文件演奏开始 "+screenInfo()+" "+windowInfo());if(controls!=null)controls.setActive(true);fileOrigin=origin;fileWidth=width;fileHeight=height;fileTaps=new FileTapPlan(score.taps,resume);maxFileLateMs=0;fileActive=true;status="MIDI琴类点按倒计时";
   main.postAtTime(fileNext,origin+resume);
  }
  public boolean filePlaying(){return fileActive||fileBusy;}
- public void stopFile(){fileActive=false;fileTaps=null;if(controls!=null)controls.setActive(armed);main.removeCallbacks(fileNext);if(fileBusy)cancelTouches();}
+ public void stopFile(){if(fileActive)LOG.event("文件触控停止 maxLateMs="+maxFileLateMs);fileActive=false;fileTaps=null;if(controls!=null)controls.setActive(armed);main.removeCallbacks(fileNext);if(fileBusy)cancelTouches();}
  private final Runnable fileNext=this::dispatchFile;
- private void fileFailed(String reason){fileActive=false;status=reason;BridgeService b=BridgeService.instance;if(b!=null&&b.filePlayer!=null)b.filePlayer.pauseNow(reason);cancelTouches();}
+ private void fileFailed(String reason){LOG.event("文件触控失败 "+reason+" "+screenInfo()+" "+windowInfo());fileActive=false;status=reason;BridgeService b=BridgeService.instance;if(b!=null&&b.filePlayer!=null)b.filePlayer.pauseNow(reason);cancelTouches();}
  private long awaitFileGesture(long duration){long token=fileGuard.begin(SystemClock.uptimeMillis(),duration);fileBusy=true;main.removeCallbacks(fileWatchdog);main.postAtTime(fileWatchdog,fileGuard.deadline());return token;}
- private boolean finishFileGesture(long token){if(!fileGuard.finish(token))return false;main.removeCallbacks(fileWatchdog);fileBusy=false;return true;}
+ private boolean finishFileGesture(long token){if(!fileGuard.finish(token)){LOG.count(STALE);return false;}main.removeCallbacks(fileWatchdog);fileBusy=false;return true;}
  private void checkFileTimeout(){if(!fileGuard.expire(SystemClock.uptimeMillis()))return;fileBusy=false;
   if(releaseOverlay!=null){checkReleaseTimeout();return;}
-  fileFailed("系统未回报触控完成，MIDI 已暂停并请求松键；请使用琴类短点按");
+  LOG.count(TIMEOUT);fileFailed("系统未回报触控完成，MIDI 已暂停并请求松键；请使用琴类短点按");
  }
  private Path motionPath(HoldMotion m){Path path=new Path();path.moveTo(m.startX,m.startY);if(m.moved())path.lineTo(m.endX,m.endY);return path;}
  private void dispatchFile(){
@@ -70,21 +111,22 @@ public final class TouchService extends AccessibilityService {
   final FileTapPlan plan=fileTaps;if(plan==null)return;long now=Math.max(0,SystemClock.uptimeMillis()-fileOrigin),next=plan.nextStart();
   if(next==Long.MAX_VALUE){fileActive=false;return;}if(next>now){main.postAtTime(fileNext,fileOrigin+next);return;}
   maxFileLateMs=Math.max(maxFileLateMs,Math.max(0,now-next));
-  final FileTapPlan.Batch batch;try{batch=plan.batch(now,fileStrokeLimit());}catch(Exception e){fileFailed(e.getMessage());return;}
+  final FileTapPlan.Batch batch;try{batch=plan.batch(now,fileStrokeLimit());}catch(IllegalArgumentException e){fileFailed(e.getMessage());return;}catch(Exception e){fileFailed("触控规划失败 "+e.getClass().getSimpleName());return;}
   GestureDescription.Builder builder=new GestureDescription.Builder();
   android.content.SharedPreferences preferences=Config.prefs(this);
   try{for(FileTapPlan.Part p:batch.parts){
-   if(keyCovered(p.gate.key,fileWidth,fileHeight))throw new IllegalArgumentException("悬浮球遮住琴键，请拖开");
+   if(keyCovered(p.gate.key,fileWidth,fileHeight)){fileFailed("悬浮球遮住琴键，请拖开");return;}
    Path path=new Path();path.moveTo(preferences.getFloat("x"+p.gate.key,0)*fileWidth,preferences.getFloat("y"+p.gate.key,0)*fileHeight);
    builder.addStroke(new GestureDescription.StrokeDescription(path,p.offset,p.duration,false));
   }}
-  catch(Exception e){fileFailed("MIDI 手势生成失败："+e.getMessage());return;}
-  final int hits=batch.count;final long token=awaitFileGesture(batch.end-batch.from);
+  catch(Exception e){LOG.count(ERROR);fileFailed("MIDI 手势生成失败："+e.getClass().getSimpleName());return;}
+  final int hits=batch.count;LOG.count(FILE);final String trace=tracePacket("文件",hits,batch.parts.size());
+  final long started=SystemClock.uptimeMillis();final long token=awaitFileGesture(batch.end-batch.from);
   GestureResultCallback callback=new GestureResultCallback(){
-   @Override public void onCompleted(GestureDescription g){if(!finishFileGesture(token))return;if(fileTaps!=plan||!plan.complete(batch))return;sent+=hits;status="MIDI琴类点按运行中";long next=plan.nextStart();if(next==Long.MAX_VALUE)fileActive=false;else if(fileActive)main.postAtTime(fileNext,Math.max(SystemClock.uptimeMillis(),fileOrigin+next));}
-   @Override public void onCancelled(GestureDescription g){if(!finishFileGesture(token))return;dropped+=hits;fileFailed("触控被取消，MIDI 已暂停并请求松键");}
+   @Override public void onCompleted(GestureDescription g){if(!finishFileGesture(token))return;completed(trace,hits,started);if(fileTaps!=plan||!plan.complete(batch))return;sent+=hits;status="MIDI琴类点按运行中";long next=plan.nextStart();if(next==Long.MAX_VALUE)fileActive=false;else if(fileActive)main.postAtTime(fileNext,Math.max(SystemClock.uptimeMillis(),fileOrigin+next));}
+   @Override public void onCancelled(GestureDescription g){if(!finishFileGesture(token))return;LOG.count(CANCEL);dropped+=hits;fileFailed("触控被取消，MIDI 已暂停并请求松键");}
   };
-  try{if(!dispatchGesture(builder.build(),callback,main)){finishFileGesture(token);fileFailed("系统拒绝 MIDI 触控，已暂停并请求松键");}}catch(Exception e){finishFileGesture(token);fileFailed("触控提交失败："+e.getMessage());}
+  try{if(!dispatchGesture(builder.build(),callback,main)){LOG.count(REJECT);finishFileGesture(token);fileFailed("系统拒绝 MIDI 触控，已暂停并请求松键");}else accepted(trace,hits);}catch(Exception e){LOG.count(ERROR);finishFileGesture(token);fileFailed("触控提交失败："+e.getClass().getSimpleName());}
  }
  /** Cancel retained pointers only with controls closed and a full-screen consuming shield. */
  private void cancelTouches(){
@@ -100,13 +142,13 @@ public final class TouchService extends AccessibilityService {
  }
  private void startRecovery(){
   if(closing||releaseOverlay!=null||(controls!=null&&controls.interacting()))return;
-  releaseDeferred=false;final long recoveryToken=recovery.begin(SystemClock.uptimeMillis());
+  LOG.event("触控释放开始 重置="+resetRequested);releaseDeferred=false;final long recoveryToken=recovery.begin(SystemClock.uptimeMillis());
   if(controls!=null)controls.setRecovery(true);
   View shield=new View(this);shield.setBackgroundColor(0x01000000);releaseOverlay=shield;
   // The framework completion is authoritative even if the consuming View misses its UP.
   shield.setOnTouchListener((v,e)->true);
   WindowManager.LayoutParams params=overlayParams(-1,-1);params.flags|=WindowManager.LayoutParams.FLAG_FULLSCREEN;
-  try{wm.addView(shield,params);}catch(Exception e){releaseOverlay=null;recovery.failed(recoveryToken);status="无法创建松键恢复层；可在菜单里重置触控";if(controls!=null)controls.setRecovery(false);return;}
+  try{wm.addView(shield,params);}catch(Exception e){LOG.event("创建恢复层失败 "+e.getClass().getSimpleName());releaseOverlay=null;recovery.failed(recoveryToken);status="无法创建松键恢复层；可在菜单里重置触控";if(controls!=null)controls.setRecovery(false);return;}
   final long token=awaitFileGesture(100);main.removeCallbacks(releaseWatchdog);main.postAtTime(releaseWatchdog,recovery.deadline());
   shield.postOnAnimation(()->submitRelease(shield,token,recoveryToken));
  }
@@ -117,17 +159,17 @@ public final class TouchService extends AccessibilityService {
   GestureDescription gesture=new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(path,0,24,false)).build();
   try{boolean submitted=dispatchGesture(gesture,new GestureResultCallback(){
    @Override public void onCompleted(GestureDescription g){
-    if(!finishFileGesture(token)||!recovery.completed(recoveryToken))return;
+    if(!finishFileGesture(token)||!recovery.completed(recoveryToken))return;LOG.event("触控释放已完成");
     if(resetRequested){resetRequested=false;status="触控已重置，请重新开启映射或继续文件演奏";}
     main.postDelayed(()->{if(releaseOverlay==shield)removeReleaseOverlay();},80);
    }
-   @Override public void onCancelled(GestureDescription g){if(!finishFileGesture(token))return;recovery.failed(recoveryToken);removeReleaseOverlay();status="松键恢复被取消；菜单可用，请点重置触控";}
-  },main);if(!submitted){finishFileGesture(token);recovery.failed(recoveryToken);removeReleaseOverlay();status="系统拒绝松键恢复；菜单可用，请点重置触控";}}
-  catch(Exception e){finishFileGesture(token);recovery.failed(recoveryToken);removeReleaseOverlay();status="松键恢复失败；菜单可用，请点重置触控";}
+   @Override public void onCancelled(GestureDescription g){if(!finishFileGesture(token))return;recovery.failed(recoveryToken);removeReleaseOverlay();LOG.event("触控释放取消");status="松键恢复被取消；菜单可用，请点重置触控";}
+  },main);if(!submitted){finishFileGesture(token);recovery.failed(recoveryToken);removeReleaseOverlay();LOG.event("触控释放被拒绝");status="系统拒绝松键恢复；菜单可用，请点重置触控";}}
+  catch(Exception e){finishFileGesture(token);recovery.failed(recoveryToken);removeReleaseOverlay();LOG.event("触控释放异常 "+e.getClass().getSimpleName());status="松键恢复失败；菜单可用，请点重置触控";}
  }
  private void checkReleaseTimeout(){
   if(releaseOverlay==null)return;fileGuard.cancel();fileBusy=false;recovery.expire(SystemClock.uptimeMillis());removeReleaseOverlay();
-  if(!recovery.inputReady())status="触控释放未获确认；菜单可用，请点重置触控";
+  if(!recovery.inputReady()){LOG.event("触控释放超时");status="触控释放未获确认；菜单可用，请点重置触控";}
  }
  public void resetTouch(){main.post(()->{
   if(gameMute!=null&&gameMute.active())gameMute.cancel();
@@ -138,7 +180,13 @@ public final class TouchService extends AccessibilityService {
   if(releaseOverlay!=null){try{wm.removeView(releaseOverlay);}catch(Exception ignored){}releaseOverlay=null;}
   if(controls!=null)controls.setRecovery(false);
  }
- @Override protected void onServiceConnected(){instance=this;if(Config.prefs(this).getBoolean("live_reuse_checking",false))Config.finishReuseCheck(this,false,"上次检测中断，请重新检测");wm=(WindowManager)getSystemService(WINDOW_SERVICE);gameMute=new GameMuteController(this,wm);showToolbar();}
+ @Override protected void onServiceConnected(){instance=this;
+  try{
+   AccessibilityServiceInfo info=getServiceInfo();
+   LOG.event("无障碍已连接 手势能力="+((info.getCapabilities()&AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES)!=0)
+    +" 多窗口读取="+((info.flags&AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS)!=0));
+  }catch(RuntimeException e){LOG.event("无障碍已连接，能力未知 "+e.getClass().getSimpleName());}
+  if(Config.prefs(this).getBoolean("live_reuse_checking",false))Config.finishReuseCheck(this,false,"上次检测中断，请重新检测");wm=(WindowManager)getSystemService(WINDOW_SERVICE);gameMute=new GameMuteController(this,wm);showToolbar();}
  private void dimensions(){DisplayMetrics d=new DisplayMetrics();wm.getDefaultDisplay().getRealMetrics(d);width=d.widthPixels;height=d.heightPixels;}
 
  private String packageOf(AccessibilityNodeInfo root) {
@@ -158,48 +206,89 @@ public final class TouchService extends AccessibilityService {
    AccessibilityNodeInfo root=getRootInActiveWindow();int rootType=-1;String rootPkg="";
    if(root!=null){AccessibilityWindowInfo w=root.getWindow();if(w!=null){rootType=w.getType();w.recycle();}rootPkg=packageOf(root);}
    foreground=ForegroundResolver.resolve(windows,rootPkg,rootType,eventPackage,eventWindow);
+   int apps=0,overlays=0,system=0;boolean sysFocus=false,appFocus=false;
+   for(ForegroundResolver.Window w:windows){
+    if(w.type==ForegroundResolver.APP){apps++;appFocus|=w.focused||w.active;}
+    if(w.type==ForegroundResolver.SYSTEM){system++;sysFocus|=w.focused||w.active;}
+    if(w.type==ForegroundResolver.OVERLAY)overlays++;
+   }
+   windowTags="窗口(应用/系统/悬浮)="+apps+"/"+system+"/"+overlays+" 活跃(应用/系统)="+appFocus+"/"+sysFocus+" 根类型="+rootType;
    StringBuilder d=new StringBuilder("检测包名：").append(foreground.isEmpty()?"未能读取":foreground).append("\n事件包名：").append(eventPackage.isEmpty()?"无":eventPackage).append("\n");
    for(ForegroundResolver.Window w:windows)d.append("窗口 ").append(w.id).append(" 类型 ").append(w.type).append(" 焦点 ").append(w.focused).append(" 活动 ").append(w.active).append("：").append(w.pkg).append("\n");
    lastDiagnostic=d.toString();return foreground;
-  }catch(Exception e){lastDiagnostic="前台检测失败："+e.getClass().getSimpleName()+" / "+e.getMessage();foreground="";return "";}
+  }catch(Exception e){windowTags="读取失败 "+e.getClass().getSimpleName();lastDiagnostic="前台检测失败："+e.getClass().getSimpleName()+" / "+e.getMessage();foreground="";return "";}
  }
  private boolean inGame(){return Config.target(this,foregroundPackage());}
  private String detectionHint(){String pkg=foreground.isEmpty()?"未能读取包名":foreground;return "未识别为原神（"+pkg+"）。在游戏里点“诊断/绑定”";}
  private void showDiagnostics() {
-  String pkg=foregroundPackage();
+  String pkg=foregroundPackage();dimensions();LOG.event("手动诊断 "+screenInfo()+" "+windowInfo());
   boolean canBind=!pkg.isEmpty() && !pkg.equals(getPackageName()) && !pkg.startsWith("[") && !pkg.equals("android") && !pkg.contains("systemui") && !pkg.contains("launcher");
-  AlertDialog.Builder builder=new AlertDialog.Builder(this).setTitle("前台诊断 / 绑定原神").setMessage(lastDiagnostic+"\n当前目标："+Config.prefs(this).getString("package","（官服默认）")+"\n\n如果此刻屏幕是原神的21键琴界面，可以绑定检测包名；不要绑定其他应用。这里只检查应用，不识别琴界面。").setNegativeButton("关闭",null);
+  AlertDialog.Builder builder=new AlertDialog.Builder(this).setTitle("前台诊断 / 绑定原神").setMessage(lastDiagnostic+"\n最近映射："+LOG.description()+"\n点开悬浮球会暂停映射。\n当前目标："+Config.prefs(this).getString("package","（官服默认）")+"\n\n如果此刻屏幕是原神的21键琴界面，可以绑定检测包名；不要绑定其他应用。这里只检查应用，不识别琴界面。分享的 TXT 只含机型和近期诊断，不含屏幕内容。").setNeutralButton("分享日志",(d,w)->LogActions.share(this)).setNegativeButton("关闭",null);
   if(canBind)builder.setPositiveButton("确认此应用是原神，绑定",(dialog,which)->{
    String now=foregroundPackage();if(!now.equals(pkg)){toast("前台已变化，请回到原神再绑定");return;}
-   Config.prefs(this).edit().putString("package",pkg).apply();status="已绑定："+pkg;toast("已绑定。接着点“3点校准”");
+   Config.prefs(this).edit().putString("package",pkg).apply();LOG.event("完成绑定 "+windowInfo());status="已绑定："+pkg;toast("已绑定。接着点“3点校准”");
   });
   AlertDialog dialog=builder.create();if(dialog.getWindow()!=null)dialog.getWindow().setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY);dialog.show();
  }
  public void setArmed(boolean enabled){main.post(()->{
-  if(reuseChecking()){if(enabled)toast("先完成长按兼容检测");return;}
-  if(fileActive||fileBusy||releaseDeferred||releaseOverlay!=null){BridgeService b=BridgeService.instance;if(b!=null&&b.filePlayer!=null)b.filePlayer.pauseNow("切换实时映射，MIDI 已暂停");stopFile();if(enabled){toast("触控释放后再点开启映射");return;}}
-  if(enabled){dimensions();if(!recovery.inputReady()){status="先在悬浮菜单点重置触控；若仍失败，再重新开启无障碍服务";toast(status);return;}if(BridgeService.instance==null){status="先启动 MIDI 音源";toast(status);return;}if(!inGame()){status=detectionHint();toast(status);return;}if(!Config.calibrated(this,width,height)){status="当前屏幕尺寸尚未校准";toast(status);return;}if(!avoidBallKeys()){status="请先把悬浮球拖离琴键";toast(status);return;}}
-  boolean reuse=enabled&&Config.prefs(this).getBoolean("live_hold",true)&&Config.prefs(this).getBoolean("live_reuse",true);
-  if(reuse&&!Config.reusePassed(this)){status="请先到03 · 调音与声音，点“检测并启用触点复用”";toast(status);return;}
-  if(enabled){BridgeService b=BridgeService.instance;if(b!=null&&b.filePlayer!=null&&(b.filePlayer.running||b.filePlayer.paused||b.filePlayer.preparing))b.filePlayer.stopNow(true);}
-  armed=enabled;clearOnMain();liveReuseSession=reuse;if(controls!=null)controls.setActive(enabled);status=enabled?(Config.prefs(this).getBoolean("live_hold",true)?(reuse?"实时长按已开：触点复用，松开释放":"实时长按已开：兼容重接模式，保持音可能重新起音"):"实时映射已开：短点按"):"映射关闭";
+  if(closing)return;
+  if(!enabled){
+   if(reuseChecking())return;
+   if(fileActive||fileBusy||releaseDeferred||releaseOverlay!=null){
+    BridgeService b=BridgeService.instance;
+    if(b!=null&&b.filePlayer!=null)b.filePlayer.pauseNow("关闭实时映射，MIDI 已暂停");
+    stopFile();
+   }
+   deactivated("停止映射或音源");clearOnMain();
+   if(controls!=null)controls.setActive(false);status="映射关闭";return;
+  }
+  dimensions();foregroundPackage();
+  android.content.SharedPreferences prefs=Config.prefs(this);
+  boolean hold=prefs.getBoolean("live_hold",true),prefer=prefs.getBoolean("live_reuse",true),verified=Config.reusePassed(this);
+  LiveMode mode=LiveMode.choose(hold,prefer,verified);
+  boolean fallback=mode==LiveMode.COMPAT&&prefer;
+  BridgeService b=BridgeService.instance;
+  LOG.event("尝试开启 "+screenInfo()+" "+windowInfo());
+  LOG.event("输入="+(b==null?"后台音源未启动":b.inputState)+" 长按="+hold+" 偏好复用="+prefer+" 检测通过="+verified
+   +" 移调="+prefs.getInt("transpose",0)+" 折回="+prefs.getBoolean("fold",false));
+  if(reuseChecking()){blocked("正在检测","先完成长按兼容检测");return;}
+  if(calibration!=null||(gameMute!=null&&gameMute.active())){blocked("控制操作中","先完成校准或声音操作");return;}
+  if(fileActive||fileBusy||releaseDeferred||releaseOverlay!=null){
+   if(b!=null&&b.filePlayer!=null)b.filePlayer.pauseNow("切换实时映射，MIDI 已暂停");stopFile();
+   blocked("正在释放","触控释放后再点开启映射");return;
+  }
+  if(!recovery.inputReady()){blocked("释放未确认","先在悬浮菜单点重置触控；若仍失败，再重新开启无障碍服务");return;}
+  if(b==null){blocked("音源未启动","先启动 MIDI 音源");return;}
+  if(!Config.target(this,foreground)){blocked("前台不是目标",detectionHint());return;}
+  if(!Config.calibrated(this,width,height)){blocked("校准缺失或尺寸不符","请在原神琴界面完成当前尺寸的 3 点校准并保存");return;}
+  try{if(!avoidBallKeys()){blocked("悬浮球遮挡","请先把悬浮球拖离琴键");return;}}
+  catch(RuntimeException e){blocked("悬浮球定位异常 "+e.getClass().getSimpleName(),"悬浮球定位失败，请重新开启无障碍服务");return;}
+  if(b.filePlayer!=null&&(b.filePlayer.running||b.filePlayer.paused||b.filePlayer.preparing))b.filePlayer.stopNow(true);
+  clearOnMain();armed=true;liveMode=mode;logPackets=0;
+  if(controls!=null)controls.setActive(true);
+  LOG.arm(mode.label+(fallback?"（复用未验证，自动兼容）":""),screenInfo());
+  status="映射已开启："+mode.label+(fallback?"（复用未检测或已失效）":"");
+  toast(status);
  });}
  public void clearNotes(){main.post(()->{stopFile();clearOnMain();});}
- void stopRealtime(){armed=false;clearOnMain();if(controls!=null)controls.setActive(false);status="实时映射关闭";}
- private void clearOnMain(){pending.clear();liveNoticeUntil=0;epoch++;stopLive(); /* let any short closed gesture finish */}
+ void stopRealtime(){deactivated("暂停实时演奏");clearOnMain();if(controls!=null)controls.setActive(false);status="实时映射关闭";}
+ private void clearOnMain(){LOG.add(CLEARED,pending.size());pending.clear();liveNoticeUntil=0;epoch++;stopLive(); /* let any short closed gesture finish */}
  public void midiDown(int source,int key){main.post(()->{
-  if(!armed||calibration!=null||(gameMute!=null&&gameMute.active())||fileActive||fileBusy||releaseDeferred||releaseOverlay!=null||!recovery.inputReady())return;
-  if(!Config.prefs(this).getBoolean("live_hold",true)){note(key);return;}
+  if(!armed){LOG.count(OFF);return;}
+  if(calibration!=null||(gameMute!=null&&gameMute.active())){LOG.count(SETUP);return;}
+  if(fileActive||fileBusy||releaseDeferred||releaseOverlay!=null||!recovery.inputReady()){LOG.count(BLOCKED);return;}
+  if(liveMode==LiveMode.TAP){note(key);return;}
   dimensions();
   if(!inGame()||!Config.calibrated(this,width,height)){liveFailed("离开原神或屏幕变化，实时映射已关闭");return;}
   if(!liveKeys.hasWork()&&!liveGuard.busy()&&liveHeld.isEmpty()){liveWidth=width;liveHeight=height;}
   if(keyCovered(key,liveWidth,liveHeight)){liveFailed("悬浮球遮住了琴键，请拖开后重新开启映射");return;}
   int changed=liveKeys.down(source,key,filePointerLimit());
   if(changed<0){
+   LOG.count(liveKeys.pending()>=LiveTouchState.MAX_PENDING?QUEUE:FULL);
    dropped++;liveNotice=liveKeys.pending()>=LiveTouchState.MAX_PENDING?"起音队列已满，忽略本次按键；映射继续":"超过 "+filePointerLimit()+" 个不同琴键，忽略超出的键；松开后重新按即可";
    liveNoticeUntil=SystemClock.uptimeMillis()+1800;status=liveNotice;return;
   }
-  if(changed>0)scheduleLive(2);
+  if(changed>0){LOG.count(ROUTED);scheduleLive(2);}else LOG.count(DUPLICATE);
  });}
  public void midiUp(int source){main.post(()->{if(liveKeys.up(source))scheduleLive(0);});}
  private void scheduleLive(long delay){if(!liveGuard.busy()&&armed){main.removeCallbacks(liveNext);main.postDelayed(liveNext,delay);}}
@@ -208,9 +297,10 @@ public final class TouchService extends AccessibilityService {
   if(touching)cancelTouches();else{liveGuard.cancel();liveBudget.clear();liveSlots.clear();}
  }
  private void liveFailed(String reason){
-  armed=false;status=reason;pending.clear();epoch++;if(controls!=null)controls.setActive(false);cancelTouches();
+  LOG.issue(reason+" "+screenInfo()+" "+windowInfo());
+  deactivated("实时触控已停止");status=reason;pending.clear();epoch++;if(controls!=null)controls.setActive(false);cancelTouches();
  }
- private void checkLiveTimeout(){if(liveGuard.expire(SystemClock.uptimeMillis()))liveFailed("实时触控未回报完成，已关闭映射并请求松键");}
+ private void checkLiveTimeout(){if(liveGuard.expire(SystemClock.uptimeMillis())){LOG.count(TIMEOUT);liveFailed("实时触控未回报完成，已关闭映射并请求松键");}}
  private boolean finishLiveGesture(long token){if(!liveGuard.finish(token))return false;main.removeCallbacks(liveWatchdog);return true;}
  private void dispatchLive(){
   if(liveGuard.busy())return;
@@ -223,17 +313,20 @@ public final class TouchService extends AccessibilityService {
   final LiveTouchPlan plan;final boolean reconnect;final LiveTouchSlots.Batch allocation;final LiveGestureBatch batch;
   try{
    LiveTouchPlan requested=LiveTouchPlan.create(liveKeys,previous,fileStrokeLimit(),filePointerLimit());
-   reconnect=!liveReuseSession&&liveBudget.needsReconnect(requested);plan=reconnect?LiveTouchPlan.releaseAll(previous,liveKeys.revision()):requested;if(plan.parts.isEmpty())return;
-   allocation=liveReuseSession?liveSlots.plan(plan):null;
+   reconnect=liveMode!=LiveMode.REUSE&&liveBudget.needsReconnect(requested);plan=reconnect?LiveTouchPlan.releaseAll(previous,liveKeys.revision()):requested;if(plan.parts.isEmpty())return;
+   allocation=liveMode==LiveMode.REUSE?liveSlots.plan(plan):null;
    android.content.SharedPreferences prefs=Config.prefs(this);float[] xs=new float[21],ys=new float[21];
    for(int k=0;k<21;k++){xs[k]=prefs.getFloat("x"+k,0)*liveWidth;ys[k]=prefs.getFloat("y"+k,0)*liveHeight;}
    batch=new LiveGestureBatch(plan,allocation,liveHeld,xs,ys,liveWidth);
-  }catch(Exception|LinkageError e){liveFailed("实时触控计划失败："+e.getClass().getSimpleName()+" / "+e.getMessage());return;}
+  }catch(Exception|LinkageError e){LOG.count(ERROR);liveFailed("实时触控计划失败："+e.getClass().getSimpleName());return;}
   final int hits=batch.hits;final long started=SystemClock.uptimeMillis(),token=liveGuard.begin(started,plan.duration);
+  LOG.count(HOLD);if(reconnect)LOG.count(RECONNECT);
+  final String trace=tracePacket(liveMode.label,hits,plan.parts.size());
   main.postAtTime(liveWatchdog,liveGuard.deadline());
   GestureResultCallback callback=new GestureResultCallback(){
    @Override public void onCompleted(GestureDescription g){
-    if(!finishLiveGesture(token))return;
+    if(!finishLiveGesture(token)){LOG.count(STALE);return;}
+    completed(trace,hits,started);
     if(allocation!=null){if(!batch.serialized()){reuseUnavailable();return;}if(!liveSlots.complete(allocation)){liveFailed("触点状态已变化，请重新开启映射");return;}}
     else liveBudget.completed(plan);
     sent+=hits;plan.acknowledge(liveKeys);liveHeld.clear();liveHeld.putAll(batch.tail);
@@ -242,66 +335,98 @@ public final class TouchService extends AccessibilityService {
     if(!armed){stopLive();return;}
     if(liveKeys.hasWork()||!liveHeld.isEmpty())main.postAtTime(liveNext,liveKeys.revision()!=plan.revision?SystemClock.uptimeMillis():Math.max(SystemClock.uptimeMillis(),started+plan.duration));
    }
-   @Override public void onCancelled(GestureDescription g){if(!finishLiveGesture(token))return;dropped+=hits;liveFailed("实时触控被取消，已关闭映射并请求松键");}
+   @Override public void onCancelled(GestureDescription g){if(!finishLiveGesture(token)){LOG.count(STALE);return;}LOG.count(CANCEL);dropped+=hits;liveFailed("实时触控被取消，已关闭映射并请求松键");}
   };
-  try{if(!dispatchGesture(batch.gesture,callback,main)){finishLiveGesture(token);liveFailed("系统拒绝实时触控，已请求松键");}else if(allocation!=null&&!batch.serialized()){reuseUnavailable();}}
-  catch(Exception|LinkageError e){finishLiveGesture(token);liveFailed("实时触控提交失败："+e.getClass().getSimpleName()+" / "+e.getMessage());}
+  try{if(!dispatchGesture(batch.gesture,callback,main)){finishLiveGesture(token);LOG.count(REJECT);liveFailed("系统拒绝实时触控，已请求松键");}else{accepted(trace,hits);if(allocation!=null&&!batch.serialized())reuseUnavailable();}}
+  catch(Exception|LinkageError e){finishLiveGesture(token);LOG.count(ERROR);liveFailed("实时触控提交失败："+e.getClass().getSimpleName());}
  }
- private void reuseUnavailable(){Config.finishReuseCheck(this,false,"系统未采用复用编号，请重新检测");liveFailed("触点复用不可用，已关闭映射并请求松键；请重新检测");}
+ private void reuseUnavailable(){LOG.count(ERROR);Config.finishReuseCheck(this,false,"系统未采用复用编号，请重新检测");liveFailed("触点复用不可用，已关闭映射并请求松键；请重新检测");}
  public boolean reuseChecking(){return reusePreparing||reuseTest!=null;}
  public void testTouchReuse(){main.post(()->{
   if(reuseChecking()){toast("长按兼容检测正在进行");return;}
   if(calibration!=null||(gameMute!=null&&gameMute.active())){toast("先结束校准或声音操作");return;}
-  stopFile();stopRealtime();hideToolbar();Config.beginReuseCheck(this);reusePreparing=true;reusePrepareDeadline=SystemClock.uptimeMillis()+2000;status="正在准备长按兼容检测…";main.postDelayed(reusePreparation,180);
+  stopFile();stopRealtime();LOG.event("复用检测开始");hideToolbar();Config.beginReuseCheck(this);reusePreparing=true;reusePrepareDeadline=SystemClock.uptimeMillis()+2000;status="正在准备长按兼容检测…";main.postDelayed(reusePreparation,180);
  });}
  private void prepareReuseTest(){
   if(!reusePreparing||closing)return;
   if(!controlsReleased()||!recovery.inputReady()){
    if(SystemClock.uptimeMillis()<reusePrepareDeadline){main.postDelayed(reusePreparation,80);return;}
-   reusePreparing=false;Config.finishReuseCheck(this,false,"上一组触控尚未释放，请先重置触控再检测");status=Config.reuseStatus(this);showToolbar();toast(status);return;
+   reusePreparing=false;LOG.event("复用检测准备超时");Config.finishReuseCheck(this,false,"上一组触控尚未释放，请先重置触控再检测");status=Config.reuseStatus(this);showToolbar();toast(status);return;
   }
   reusePreparing=false;reuseTest=new TouchReuseTest(this,main,this::finishReuseTest);
   try{WindowManager.LayoutParams p=overlayParams(-1,-1);p.flags|=WindowManager.LayoutParams.FLAG_FULLSCREEN;wm.addView(reuseTest.view,p);status="正在检测长按兼容性，请暂时不要触屏";reuseTest.start();}
-  catch(Exception|LinkageError e){TouchReuseTest test=reuseTest;reuseTest=null;test.dispose();try{wm.removeView(test.view);}catch(Exception ignored){}Config.finishReuseCheck(this,false,"无法打开检测页面："+e.getClass().getSimpleName());status=Config.reuseStatus(this);showToolbar();toast(status);}
+  catch(Exception|LinkageError e){TouchReuseTest test=reuseTest;reuseTest=null;test.dispose();try{wm.removeView(test.view);}catch(Exception ignored){}LOG.event("复用检测页面失败 "+e.getClass().getSimpleName());Config.finishReuseCheck(this,false,"无法打开检测页面："+e.getClass().getSimpleName());status=Config.reuseStatus(this);showToolbar();toast(status);}
  }
  private void finishReuseTest(boolean passed,String detail,boolean released){
   TouchReuseTest test=reuseTest;if(test==null)return;reuseTest=null;test.dispose();try{wm.removeView(test.view);}catch(Exception ignored){}
+  LOG.event("复用检测 通过="+passed+" 释放确认="+released+" "+detail);
   Config.finishReuseCheck(this,passed,detail);status=Config.reuseStatus(this);if(!released)cancelTouches();showToolbar();toast(status);
  }
  public void cancelReuseTest(){main.post(()->{
-  if(reusePreparing){reusePreparing=false;main.removeCallbacks(reusePreparation);Config.finishReuseCheck(this,false,"已取消检测");status=Config.reuseStatus(this);showToolbar();}
+  if(reusePreparing){reusePreparing=false;main.removeCallbacks(reusePreparation);LOG.event("取消复用检测");Config.finishReuseCheck(this,false,"已取消检测");status=Config.reuseStatus(this);showToolbar();}
   if(reuseTest!=null)reuseTest.abort("已取消检测，可随时重新检测");
  });}
- public void note(int index){main.post(()->{
-  if(!armed || calibration!=null || (gameMute!=null && gameMute.active()))return;
-  if(fileActive||fileBusy||releaseDeferred||releaseOverlay!=null||liveGuard.busy()||!liveHeld.isEmpty()||!recovery.inputReady())return;
+ private void note(int index){
+  if(liveGuard.busy()||!liveHeld.isEmpty()){LOG.count(BLOCKED);return;}
   dimensions();
-  if(!inGame()){status="原神不在前台，已忽略点击";clearOnMain();return;}
-  if(!Config.calibrated(this,width,height)){setArmed(false);status="屏幕尺寸变化，请重新校准";return;}
-  if(pending.size()>=64){pending.removeFirst();dropped++;}
-  if(keyCovered(index,width,height)){setArmed(false);status="悬浮球遮住了琴键，请拖开";return;}
-  pending.addLast(new Hit(index));
-  if(!busy) {busy=true;main.postDelayed(this::dispatchNext,4);}
- });}
+  if(!inGame()){stopTap("原神不在前台，已暂停点按");return;}
+  if(!Config.calibrated(this,width,height)){stopTap("屏幕尺寸变化，请重新校准");return;}
+  if(keyCovered(index,width,height)){stopTap("悬浮球遮住了琴键，请拖开");return;}
+  if(pending.size()>=64){pending.removeFirst();dropped++;LOG.count(QUEUE);}
+  LOG.count(ROUTED);pending.addLast(new Hit(index));
+  if(!busy){busy=true;main.postDelayed(this::dispatchNext,4);}
+ }
+ private void stopTap(String reason){
+  LOG.issue(reason+" "+windowInfo()+" "+screenInfo());
+  deactivated(reason);clearOnMain();status=reason;
+  if(controls!=null)controls.setActive(false);
+ }
+ private void checkTapTimeout(){
+  if(!tapGuard.expire(SystemClock.uptimeMillis()))return;
+  LOG.count(TIMEOUT);dropped+=tapHits;busy=false;
+  stopTap("短点按未收到系统回调，请重新开启映射");
+ }
+ private void finishTap(long token,int session,int hits,long start,String trace,BridgeLog.Count result){
+  if(!tapGuard.finish(token)){LOG.count(STALE);return;}
+  main.removeCallbacks(tapWatchdog);busy=false;
+  if(result==COMPLETE){
+   sent+=hits;completed(trace,hits,start);
+   if(session==epoch&&armed)status="映射运行中：短点按";
+  }else{
+   LOG.count(result);dropped+=hits;
+   String why=result==CANCEL?"短点按被取消":result==REJECT?"系统拒绝短点按":"短点按提交异常";
+   if(session==epoch&&armed){status=why;LOG.issue(why+" "+windowInfo());}
+  }
+  if(session!=epoch)LOG.count(STALE);
+  if(armed&&!pending.isEmpty()){busy=true;main.postDelayed(this::dispatchNext,4);}
+ }
  private void dispatchNext() {
-  if(!armed || calibration!=null || !inGame()){pending.clear();busy=false;return;}
+  if(!armed||calibration!=null){LOG.add(CLEARED,pending.size());pending.clear();busy=false;return;}
+  dimensions();
+  if(!inGame()||!Config.calibrated(this,width,height)){busy=false;stopTap("前台或屏幕变化，已暂停点按");return;}
   long now=SystemClock.uptimeMillis();
-  while(!pending.isEmpty() && now-pending.peekFirst().time>150){pending.removeFirst();dropped++;}
+  while(!pending.isEmpty()&&now-pending.peekFirst().time>150){pending.removeFirst();dropped++;LOG.count(LATE);}
   if(pending.isEmpty()){busy=false;return;}
-  int token=epoch;ArrayList<Hit> batch=new ArrayList<>();HashSet<Integer> keys=new HashSet<>();
+  int session=epoch;ArrayList<Hit> batch=new ArrayList<>();HashSet<Integer> keys=new HashSet<>();
   long start=pending.peekFirst().time;
   int max=filePointerLimit();
-  while(!pending.isEmpty() && batch.size()<max && pending.peekFirst().time-start<=4) {
+  while(!pending.isEmpty()&&batch.size()<max&&pending.peekFirst().time-start<=4) {
    Hit hit=pending.peekFirst();if(keys.contains(hit.ix))break;pending.removeFirst();keys.add(hit.ix);batch.add(hit);
   }
-  GestureDescription.Builder g=new GestureDescription.Builder();android.content.SharedPreferences p=Config.prefs(this);
-  for(Hit hit:batch){Path path=new Path();path.moveTo(p.getFloat("x"+hit.ix,0)*width,p.getFloat("y"+hit.ix,0)*height);g.addStroke(new GestureDescription.StrokeDescription(path,0,24));}
-  GestureResultCallback done=new GestureResultCallback(){
-   @Override public void onCompleted(GestureDescription d){sent+=batch.size();if(token==epoch&&armed)status="映射运行中";finish();}
-   @Override public void onCancelled(GestureDescription d){dropped+=batch.size();if(token==epoch&&armed)status="触控被取消：避免同时手动点击";finish();}
-   private void finish(){busy=false;if(token!=epoch)pending.clear();if(armed && !pending.isEmpty()){busy=true;main.postDelayed(TouchService.this::dispatchNext,4);}}
-  };
-  if(!dispatchGesture(g.build(),done,main)){dropped+=batch.size();busy=false;status="系统拒绝触控";if(!pending.isEmpty()){busy=true;main.postDelayed(this::dispatchNext,4);}}
+  final int hits=batch.size();
+  final String trace=tracePacket("短点按",hits,hits);
+  final long token=tapGuard.begin(now,24);tapHits=hits;
+  LOG.count(TAP);main.postAtTime(tapWatchdog,tapGuard.deadline());
+  try{
+   GestureDescription.Builder g=new GestureDescription.Builder();android.content.SharedPreferences p=Config.prefs(this);
+   for(Hit hit:batch){Path path=new Path();path.moveTo(p.getFloat("x"+hit.ix,0)*width,p.getFloat("y"+hit.ix,0)*height);g.addStroke(new GestureDescription.StrokeDescription(path,0,24));}
+   GestureResultCallback done=new GestureResultCallback(){
+    @Override public void onCompleted(GestureDescription d){finishTap(token,session,hits,now,trace,COMPLETE);}
+    @Override public void onCancelled(GestureDescription d){finishTap(token,session,hits,now,trace,CANCEL);}
+   };
+   if(dispatchGesture(g.build(),done,main))accepted(trace,hits);
+   else finishTap(token,session,hits,now,trace,REJECT);
+  }catch(Exception|LinkageError e){LOG.event("短点按异常 "+e.getClass().getSimpleName());finishTap(token,session,hits,now,trace,ERROR);}
  }
  private int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
  private WindowManager.LayoutParams overlayParams(int w,int h) {
@@ -327,6 +452,7 @@ public final class TouchService extends AccessibilityService {
  }
  void refreshLocalMuteControl(){if(controls!=null)controls.refreshToggleLabel();}
  private void pauseForControls(){
+  deactivated("触碰悬浮球或打开菜单");
   BridgeService b=BridgeService.instance;if(b!=null&&b.filePlayer!=null&&(b.filePlayer.gameMode||b.filePlayer.preparing))b.filePlayer.pauseNow("打开控制菜单，游戏演奏已暂停");
   stopRealtime();
  }
@@ -349,23 +475,23 @@ public final class TouchService extends AccessibilityService {
   if(dialog.getWindow()!=null)dialog.getWindow().setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY);dialog.show();
  }
  int[] screenSize(){dimensions();return new int[]{width,height};}
- void prepareGameControl(){BridgeService b=BridgeService.instance;if(b!=null&&b.filePlayer!=null)b.filePlayer.pauseNow("执行游戏声音操作，MIDI 已暂停");stopFile();armed=false;clearOnMain();hideToolbar();}
+ void prepareGameControl(){BridgeService b=BridgeService.instance;if(b!=null&&b.filePlayer!=null)b.filePlayer.pauseNow("执行游戏声音操作，MIDI 已暂停");stopFile();deactivated("游戏声音操作");clearOnMain();hideToolbar();}
  void finishGameControl(){showToolbar();}
  public void configureGameSound(){main.post(()->{if(gameMute!=null)gameMute.configure();});}
  private void beginCalibration() {
-  if(!inGame()){toast(detectionHint());return;}
-  dimensions();if(width<=height){toast("请横屏打开原神再校准");return;}
+  if(!inGame()){LOG.event("无法校准 "+windowInfo());toast(detectionHint());return;}
+  dimensions();if(width<=height){LOG.event("非横屏校准 "+screenInfo());toast("请横屏打开原神再校准");return;}
   AlertDialog dialog=new AlertDialog.Builder(this).setTitle("选择校准方式")
    .setItems(new String[]{"稳健3点：C3 → B3 → C5（推荐）","快速3点：C3 → D3 → C4","5点核对：C3 → D3 → C4 → B3 → C5"},(d,choice)->startCalibration(choice==0?GridCalibration.ROBUST:choice==1?GridCalibration.QUICK:GridCalibration.CHECKED)).setNegativeButton("取消",null).create();
   if(dialog.getWindow()!=null)dialog.getWindow().setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY);dialog.show();
  }
  private void startCalibration(int mode) {
   if(!inGame()){toast(detectionHint());return;}
-  BridgeService b=BridgeService.instance;if(b!=null&&b.filePlayer!=null)b.filePlayer.pauseNow("开始校准，MIDI 已暂停");stopFile();dimensions();armed=false;clearOnMain();
+  BridgeService b=BridgeService.instance;if(b!=null&&b.filePlayer!=null)b.filePlayer.pauseNow("开始校准，MIDI 已暂停");stopFile();dimensions();deactivated("开始校准");clearOnMain();LOG.event("开始校准 模式="+mode+" "+screenInfo());
   if(calibration!=null)return;
   hideToolbar();CalibrationView view=new CalibrationView(mode);calibration=view;
   WindowManager.LayoutParams p=overlayParams(-1,-1);p.flags|=WindowManager.LayoutParams.FLAG_FULLSCREEN;
-  try{wm.addView(view,p);}catch(Exception e){calibration=null;showToolbar();toast("校准层失败："+e.getMessage());}
+  try{wm.addView(view,p);}catch(Exception e){LOG.event("校准层失败 "+e.getClass().getSimpleName());calibration=null;showToolbar();toast("校准层失败："+e.getMessage());}
  }
  private void finishCalibration(){if(calibration!=null){wm.removeView(calibration);calibration=null;}showToolbar();}
  private final class CalibrationView extends View {
@@ -389,13 +515,13 @@ public final class TouchService extends AccessibilityService {
     if(points!=null && e.getX()>getWidth()-dp(140)){index=0;points=null;invalidate();return true;}
     if(points!=null && e.getX()>getWidth()-dp(210)){
      android.content.SharedPreferences.Editor ed=Config.prefs(TouchService.this).edit().putInt("width",width).putInt("height",height);
-     for(int i=0;i<21;i++){ed.putFloat("x"+i,points[i][0]/width);ed.putFloat("y"+i,points[i][1]/height);}ed.apply();finishCalibration();toast("21键位置已保存；点开启映射后演奏");
+     for(int i=0;i<21;i++){ed.putFloat("x"+i,points[i][0]/width);ed.putFloat("y"+i,points[i][1]/height);}ed.apply();LOG.event("已保存 21 键校准 "+screenInfo());finishCalibration();toast("21键位置已保存；点开启映射后演奏");
     }return true;
    }
    if(points!=null)return true;
    dimensions();if(width!=originalWidth||height!=originalHeight){finishCalibration();toast("屏幕方向变化，校准已取消");return true;}
    xs[index]=e.getRawX();ys[index]=e.getRawY();index++;
-   if(index==anchors.length){try{points=GridCalibration.calculate(xs,ys,mode,width,height);}catch(IllegalArgumentException ex){index=0;toast(ex.getMessage());}}invalidate();return true;
+   if(index==anchors.length){try{points=GridCalibration.calculate(xs,ys,mode,width,height);}catch(IllegalArgumentException ex){LOG.event("校准不通过 "+ex.getMessage());index=0;toast(ex.getMessage());}}invalidate();return true;
   }
  }
  private void toast(String s){Toast.makeText(this,s,Toast.LENGTH_LONG).show();}
@@ -407,13 +533,13 @@ public final class TouchService extends AccessibilityService {
    String cls=e.getClassName()==null?"":e.getClassName().toString();
    if(!overlay && (appEvent || cls.endsWith("Activity") || Config.target(this,pkg))){eventPackage=pkg;eventWindow=e.getWindowId();}
   }
-  if(e.getEventType()==AccessibilityEvent.TYPE_WINDOWS_CHANGED && (e.getWindowChanges()&AccessibilityEvent.WINDOWS_CHANGE_REMOVED)!=0 && e.getWindowId()==eventWindow){eventPackage="";eventWindow=-1;}
+  if(Build.VERSION.SDK_INT>=28 && e.getEventType()==AccessibilityEvent.TYPE_WINDOWS_CHANGED && (e.getWindowChanges()&AccessibilityEvent.WINDOWS_CHANGE_REMOVED)!=0 && e.getWindowId()==eventWindow){eventPackage="";eventWindow=-1;}
   if(!inGame()){
    if(fileActive){fileFailed("已切离原神，MIDI 自动暂停");}
    if(!pending.isEmpty())clearOnMain();
-   if(armed){armed=false;clearOnMain();if(controls!=null)controls.setActive(false);status="已切离原神，映射自动关闭";}
+   if(armed){LOG.event("前台变化 "+windowInfo());deactivated("切离原神或前台未识别");clearOnMain();if(controls!=null)controls.setActive(false);status="已切离原神，映射自动关闭";}
   }
  }
- @Override public void onInterrupt(){cancelReuseTest();BridgeService b=BridgeService.instance;if(b!=null&&b.filePlayer!=null)b.filePlayer.pauseNow("无障碍中断，MIDI 已暂停");setArmed(false);}
- @Override public void onDestroy(){closing=true;reusePreparing=false;main.removeCallbacks(reusePreparation);if(reuseTest!=null){reuseTest.dispose();try{wm.removeView(reuseTest.view);}catch(Exception ignored){}reuseTest=null;}liveSlots.clear();BridgeService b=BridgeService.instance;if(b!=null&&b.filePlayer!=null)b.filePlayer.pauseNow("无障碍关闭，MIDI 已暂停");stopFile();fileGuard.cancel();liveGuard.cancel();liveKeys.clear();liveHeld.clear();removeReleaseOverlay();instance=null;armed=false;pending.clear();if(gameMute!=null)gameMute.close();main.removeCallbacksAndMessages(null);if(calibration!=null)wm.removeView(calibration);if(controls!=null)controls.close();super.onDestroy();}
+ @Override public void onInterrupt(){LOG.event("无障碍中断");deactivated("无障碍中断");cancelReuseTest();BridgeService b=BridgeService.instance;if(b!=null&&b.filePlayer!=null)b.filePlayer.pauseNow("无障碍中断，MIDI 已暂停");setArmed(false);}
+ @Override public void onDestroy(){LOG.event("无障碍服务关闭");deactivated("无障碍关闭");closing=true;tapGuard.cancel();reusePreparing=false;main.removeCallbacks(reusePreparation);if(reuseTest!=null){reuseTest.dispose();try{wm.removeView(reuseTest.view);}catch(Exception ignored){}reuseTest=null;}liveSlots.clear();BridgeService b=BridgeService.instance;if(b!=null&&b.filePlayer!=null)b.filePlayer.pauseNow("无障碍关闭，MIDI 已暂停");stopFile();fileGuard.cancel();liveGuard.cancel();liveKeys.clear();liveHeld.clear();removeReleaseOverlay();instance=null;armed=false;pending.clear();if(gameMute!=null)gameMute.close();main.removeCallbacksAndMessages(null);if(calibration!=null)wm.removeView(calibration);if(controls!=null)controls.close();super.onDestroy();}
 }

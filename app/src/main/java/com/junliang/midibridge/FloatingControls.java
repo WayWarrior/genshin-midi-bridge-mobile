@@ -32,7 +32,7 @@ final class FloatingControls {
   if(closed)return;hidden=false;if(ball!=null)return;size();int side=dp(36);
   android.content.SharedPreferences p=Config.prefs(context);OverlayPlacement.Position pos=OverlayPlacement.ball(p.getFloat("ball_x",1),p.getFloat("ball_y",.45f),width,height,side,dp(8));
   ball=new Ball();ballParams=params(side,side);ballParams.x=pos.x;ballParams.y=pos.y;
-  try{wm.addView(ball,ballParams);}catch(Exception e){ball=null;toast("悬浮球显示失败："+e.getMessage());}
+  try{wm.addView(ball,ballParams);}catch(Exception e){BridgeLog.LOG.event("悬浮球显示失败 "+e.getClass().getSimpleName());ball=null;toast("悬浮球显示失败："+e.getMessage());}
  }
  void hide(){hidden=true;collapse();if(ball!=null){ball.cancelPress();try{wm.removeView(ball);}catch(Exception ignored){}ball=null;}}
  void close(){closed=true;hide();main.removeCallbacksAndMessages(null);}
@@ -63,7 +63,7 @@ final class FloatingControls {
  private void waitForOpen(){
   if(!opening||closed||hidden)return;
   if(recovering||!ready.getAsBoolean()){
-   if(SystemClock.uptimeMillis()-openStarted>=1100){opening=false;toast("触控尚未成功释放，请检查琴键状态或重新开启无障碍服务");return;}
+   if(SystemClock.uptimeMillis()-openStarted>=1100){opening=false;BridgeLog.LOG.event("悬浮菜单等待释放超时");toast("触控尚未成功释放，请检查琴键状态或重新开启无障碍服务");return;}
    main.postDelayed(waitOpen,16);return;
   }
   opening=false;showPanel();
@@ -74,13 +74,13 @@ final class FloatingControls {
   list.setBackground(GardenStyle.shape(context,0xfff9fcf5,0xffd7e6cd,18));
   TextView title=new TextView(context);title.setText("✿  原琴小花园");title.setTextSize(13);title.setTextColor(GardenStyle.GREEN);title.setGravity(Gravity.CENTER_VERTICAL);list.addView(title,new LinearLayout.LayoutParams(-1,dp(28)));
   for(int i=0;i<labels.length;i+=2){LinearLayout row=new LinearLayout(context);
-   for(int j=i;j<Math.min(labels.length,i+2);j++){final int index=j;Button b=new Button(context);b.setText(labels[j]);if(index==toggleIndex)toggleButton=b;GardenStyle.button(b,index==0?1:0);b.setTextSize(12);b.setMinHeight(0);b.setMinimumHeight(0);b.setPadding(dp(2),0,dp(2),0);b.setOnClickListener(v->{if(recovering)return;if(index==toggleIndex){actions[index].run();b.setText(labelSource.get()[index]);return;}collapse();main.postDelayed(actions[index],80);});LinearLayout.LayoutParams bp=new LinearLayout.LayoutParams(0,dp(42),1);bp.setMargins(dp(2),dp(2),dp(2),dp(2));row.addView(b,bp);}
+   for(int j=i;j<Math.min(labels.length,i+2);j++){final int index=j;Button b=new Button(context);b.setText(labels[j]);if(index==toggleIndex)toggleButton=b;GardenStyle.button(b,index==0?1:0);b.setTextSize(12);b.setMinHeight(0);b.setMinimumHeight(0);b.setPadding(dp(2),0,dp(2),0);b.setOnClickListener(v->{if(recovering)return;if(index==0)BridgeLog.LOG.event("悬浮菜单点击开启映射");if(index==toggleIndex){actions[index].run();b.setText(labelSource.get()[index]);return;}collapse();main.postDelayed(actions[index],80);});LinearLayout.LayoutParams bp=new LinearLayout.LayoutParams(0,dp(42),1);bp.setMargins(dp(2),dp(2),dp(2),dp(2));row.addView(b,bp);}
    list.addView(row);
   }
   ScrollView scroll=new ScrollView(context);scroll.addView(list);panel=scroll;
   int panelWidth=Math.min(dp(272),width-dp(16)),panelHeight=Math.min(dp(44+46*((labels.length+1)/2)),height-dp(16));
   OverlayPlacement.Position pos=OverlayPlacement.panel(ballParams.x,ballParams.y,ballParams.width,panelWidth,panelHeight,width,height,dp(8));WindowManager.LayoutParams p=params(panelWidth,panelHeight);p.x=pos.x;p.y=pos.y;
-  try{wm.addView(panel,p);}catch(Exception e){panel=null;toast("菜单显示失败："+e.getMessage());}
+  try{wm.addView(panel,p);}catch(Exception e){BridgeLog.LOG.event("悬浮菜单显示失败 "+e.getClass().getSimpleName());panel=null;toast("菜单显示失败："+e.getMessage());}
  }
  private void toast(String text){Toast.makeText(context,text,Toast.LENGTH_LONG).show();}
  private final class Ball extends View {

@@ -4,7 +4,7 @@
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Android%208.0%2B%20%7C%20HarmonyOS%204.x-3ddc84.svg)](#兼容性)
 
-> Genshin MIDI Bridge (Mobile) — 把 USB MIDI 键盘 / 电钢琴接到**手机、平板**上，实时映射成《原神》21 键「风物之诗琴」的触控按键；同时支持导入 MIDI 文件自动演奏。
+> Genshin MIDI Bridge (Mobile) — 把 **USB / 蓝牙 BLE MIDI** 键盘、电钢琴接到**手机、平板**上，实时映射成《原神》21 键「风物之诗琴」的触控按键；同时支持导入 MIDI 文件自动演奏。当前版本 **0.20**。
 
 **这是移动端工程（Android APK / 鸿蒙安卓兼容环境），不是电脑端方案。** 网上同类工程大多跑在 PC 上（模拟键盘、模拟点击），本项目直接跑在手机或平板本地，不经过电脑转发，因此没有「电脑中转」那一层延迟。
 
@@ -20,7 +20,7 @@
 | 系统 | Android 8.0（API 26）及以上；鸿蒙 4.x 的安卓兼容环境可以运行 |
 | 已验证 | 鸿蒙 4 平板、一加 Ace6T（未装原神，但功能正常） |
 | **未测试** | **鸿蒙 5.0 及以上没有测试，不知道能不能用**；其他品牌设备也未逐个验证 |
-| MIDI 输入 | 需要系统 MIDI 服务 + USB OTG / Type-C 转接头（平板只有 Type-C 时需转接头） |
+| MIDI 输入 | USB OTG / Type-C 转接头（平板只有 Type-C 时需转接头），或蓝牙 BLE MIDI（0.19 起支持） |
 | 触控 | 需要开启系统「无障碍」服务，用于向游戏注入触控 |
 
 跑不起来的设备，可以把源码交给别的模型/自己改一版再编译，见下方「从源码构建」。
@@ -34,17 +34,19 @@
 - **MIDI 文件自动演奏**：导入 `.mid` / `.midi`，选音轨、调外音处理、八度折回、BPM 覆盖、按原调转 C 调，然后点「开始演奏」，3 秒倒计时后自动弹。
 - **游戏静音 / 开声**：原神没有对外音量接口，这套方案用「你录制的屏幕操作」重放：录一次「派蒙 → 设置 → 声音 → 拖滑条 → 返回 → 琴」，之后一键静音或一键开声。
 - **悬浮球**：36 dp 小球，可拖动、记忆位置，点开是功能菜单。
+- **诊断日志（0.20）**：自动在本机滚动记录映射尝试与失败原因，点悬浮球 →「诊断/绑定」→「分享日志」即可导出脱敏 TXT，方便反馈问题；不含键盘名称、蓝牙地址、音符或坐标。
 
 ## 工作原理（一句话版）
 
-USB MIDI 事件 → 后台音源（AudioTrack 低延迟 PCM16）→ 本地发声；同一事件 → 触控计划器 → 无障碍 `GestureDescription` 注入原神琴键坐标。所以「本地听得见、游戏里在点」。没有网络权限，不读界面文本。
+USB / BLE MIDI 事件 → 后台音源（AudioTrack 低延迟 PCM16）→ 本地发声；同一事件 → 触控计划器 → 无障碍 `GestureDescription` 注入原神琴键坐标。所以「本地听得见、游戏里在点」。没有网络权限，不读界面文本。
 
 ## 安装
 
-1. 到 [Releases](../../releases) 下载 `GenshinMidiBridge_Harmony4_v0.18.apk`。
-2. **先停止旧版音源，再直接覆盖安装，不要先卸载旧版**（0.18 与 0.2–0.17 的包名、无障碍组件、签名一致）。
+1. 到 [Releases](../../releases) 下载最新 APK（`GenshinMidiBridge_v0.20.apk`；旧版为 `GenshinMidiBridge_Harmony4_v0.18.apk`）。
+2. **先停止旧版音源，再直接覆盖安装，不要先卸载旧版**（0.2 起包名、无障碍组件、签名一致）。
 3. 打开应用 → 「04 · 设置」→ 确认无障碍已开启。普通应用不能自己授予无障碍权限，必须手动开。
-4. 打开「03 · 调音与声音」→ 点「检测并启用触点复用（约 3 秒）」，检测期间不要碰屏幕、不用连键盘。通过后会自动开启「按下保持触控」和「长按时复用触点」。
+4. 0.18 及以上的新装设备：回应用 →「03 · 调音与声音」点「检测并启用触点复用（约 3 秒）」，通过后可在原神重新开启映射。**0.20 起不检测也能先用兼容长按**，检测失败仍可用兼容长按或短点按。
+5. 权限：0.19 起支持蓝牙 MIDI，会申请附近的蓝牙设备权限（Android 12+ 为 `BLUETOOTH_SCAN` / `BLUETOOTH_CONNECT`，旧系统为蓝牙与位置权限）；不用蓝牙可拒绝。作为无障碍服务，若界面出现「授予受限设置 / 允许受限制的设置」需在系统设置里手动允许（ColorOS / 鸿蒙常见）。
 
 鸿蒙重置无障碍状态后仍需手动重开。
 
@@ -65,18 +67,22 @@ USB MIDI 事件 → 后台音源（AudioTrack 低延迟 PCM16）→ 本地发声
 
 原琴是 C 调，比如《我不曾忘记》是 A 调、差一个小三度。想让手指用熟悉的 A 调指法去弹，就把调**往反方向平移一个小三度**（视频里定成降 E 调）——在「02 · MIDI文件」里用「按 MIDI 原调自动转为 C 调」+「共同移调」两处配合完成，别重复转两次。
 
+- **报告问题**：弹中间几个白键（C4 / D4 / E4），每个按下松开，出现异常后点悬浮球 →「诊断/绑定」→「分享日志」，把 TXT 和发生时间、USB 还是蓝牙、本地有无声音、游戏琴键是否亮起一起发出。也可在「04 · 设置」→「分享诊断日志（TXT）」。
+
 ## 构建
 
-需要 JDK 17 + Android SDK 35（Gradle 8.9 wrapper 已在仓库里）：
+需要 JDK 17+ 与 Android SDK 35（Gradle 8.9 wrapper 已在仓库里；scripts/build-manual.sh 的验证环境为 JDK 21 + build-tools 35.0.0）：
 
 ```bash
 ./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
 
-Windows 用 `gradlew.bat`。仓库还带两条离线路线：
+Windows 用 `gradlew.bat`。仓库还带这些离线验证路线（详见 [BUILD_CHECKS.md](BUILD_CHECKS.md)）：
 
 - `scripts/build-manual.sh`：不依赖 Gradle 的 ECJ/javac + aapt2 + D8 + apksigner 构建流程。
 - `scripts/check-core.sh`：纯 Java 回归 + 内置 WAV 校验。
+- `python3 scripts/check-midi-input.py` / `python3 scripts/check-mapping.py` / `python3 scripts/check-log-share.py`：0.20 新增的 MIDI 输入、映射与日志分享检查。
+- `scripts/check-aosp-reuse.sh`：AOSP 手势与注入器兼容性验证。
 
 CI：`.github/workflows/android.yml` 会在 push / 手动触发时跑单测并产出 debug APK（Artifacts）。
 
@@ -84,7 +90,10 @@ CI：`.github/workflows/android.yml` 会在 push / 手动触发时跑单测并�
 
 ```
 app/src/main/java/com/junliang/midibridge/
-  BridgeService.java      MIDI 分流与后台音源
+  BridgeService.java      MIDI（USB / BLE）分流与后台音源
+  BleMidiScanner.java     蓝牙 BLE MIDI 扫描（0.19）
+  BridgeLog.java / LogProvider.java / LogActions.java   本机诊断日志、导出 TXT（0.20）
+  LiveMode.java           实时映射模式（短点按 / 兼容长按 / 复用）
   AudioEngine.java        PCM 输出、缓冲自适应、诊断
   AudioMixer.java         预分配混音
   FileAudioSequence.java  音频线程上的文件时序
@@ -109,7 +118,7 @@ tests/aosp-reuse/          AOSP Android 12 手势与注入器源码（Apache-2.0
 
 ## 隐私与权限
 
-需要的只有：无障碍（注入琴键触控、校准触点层、重放你录制的音量操作）、USB 设备访问、音频输出。没有网络权限，不上传任何数据。
+需要的只有：无障碍（注入琴键触控、校准触点层、重放你录制的音量操作）、USB 设备访问、音频输出；0.19 起为蓝牙 MIDI 增加蓝牙扫描/连接权限（旧系统为蓝牙与位置权限）。没有网络权限，不上传任何数据。诊断日志只保存在本机，分享的 TXT 已脱敏，不记录键盘名称、蓝牙地址、原始音符、触控坐标或界面文本。
 
 ## 素材与版权
 
@@ -121,4 +130,4 @@ tests/aosp-reuse/          AOSP Android 12 手势与注入器源码（Apache-2.0
 
 ## 版本历史
 
-0.1 → 0.18 的逐版改动、故障排查细节和回归测试结论都在 **[README_中文.md](README_中文.md)**（很长，基本是一份技术变更日志）。
+当前为 **v0.20**（映射修复与诊断日志，含 v0.19 的蓝牙 BLE MIDI）。0.1 → 0.20 的逐版改动、故障排查细节和回归测试结论都在 **[README_中文.md](README_中文.md)**（很长，基本是一份技术变更日志）。

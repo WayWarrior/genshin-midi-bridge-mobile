@@ -16,7 +16,7 @@ from pathlib import Path
 src=Path('app/src/main/AndroidManifest.xml').read_text()
 Path(sys.argv[1], 'AndroidManifest.xml').write_text(src.replace('<manifest xmlns:', '<manifest package="com.junliang.midibridge" xmlns:'))
 PYCODE
-"$APP_BUILD_TOOLS/aapt2" link -A app/src/main/assets -o "$APP_BUILD_DIR/unsigned.apk" -I "$APP_ANDROID_JAR" --manifest "$APP_BUILD_DIR/AndroidManifest.xml" --java "$APP_BUILD_DIR/gen" --min-sdk-version 26 --target-sdk-version 32 --version-code 18 --version-name 0.18.0 --debug-mode "$APP_BUILD_DIR/res.zip"
+"$APP_BUILD_TOOLS/aapt2" link -A app/src/main/assets -o "$APP_BUILD_DIR/unsigned.apk" -I "$APP_ANDROID_JAR" --manifest "$APP_BUILD_DIR/AndroidManifest.xml" --java "$APP_BUILD_DIR/gen" --min-sdk-version 26 --target-sdk-version 32 --version-code 20 --version-name 0.20.0 --debug-mode "$APP_BUILD_DIR/res.zip"
 APP_SOURCES=(app/src/main/java/com/junliang/midibridge/*.java "$APP_BUILD_DIR/gen/com/junliang/midibridge/R.java")
 if [[ -n "${ECJ_JAR:-}" ]]; then
  java -jar "$ECJ_JAR" -8 -proc:none -classpath "$APP_ANDROID_JAR" -d "$APP_BUILD_DIR/classes" "${APP_SOURCES[@]}"

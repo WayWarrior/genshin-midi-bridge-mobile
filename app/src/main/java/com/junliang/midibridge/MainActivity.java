@@ -22,10 +22,27 @@ public final class MainActivity extends Activity {
  private final HashSet<Integer> testHeld=new HashSet<>();
  private final Handler main=new Handler(Looper.getMainLooper());
  private int importNote;
+ private String shownBinding;
+ // The overlay can bind a new game while this form is in the background.
+ private void syncBinding(){
+  String saved=Config.prefs(this).getString("package","");
+  if(!saved.equals(shownBinding)){shownBinding=saved;customPackage.setText(saved);}
+ }
+ private TextView logStatus;
  private Spinner accidental,touchMode,fileSourceKey;private EditText fileSpeed,fileBpm;private CheckBox fileFold,fileNatural,fileTempoOverride,fileConvertC;
  private boolean midiImporting;
+ private BleMidiScanner bleScanner;private Spinner bleDevices;private TextView bleStatus;
+ private final List<BleMidiScanner.Entry> bleEntries=new ArrayList<>();
+ private static final int BLE_PERMISSIONS=71;
  private final Runnable poll=()->{updateStatus();main.postDelayed(this.poll,700);};
  private void updateStatus(){
+  if(currentPage==SETTINGS&&logStatus!=null){
+   syncBinding();
+   String snapshot=BridgeLog.LOG.display();
+   if(!android.text.TextUtils.equals(logStatus.getText(),snapshot)){
+    scrolls[SETTINGS].preserveForStatusUpdate();logStatus.setText(snapshot);
+   }
+  }
   if(currentPage==SOUND&&reuseStatus!=null){
    TouchService service=TouchService.instance;String check=service!=null&&service.reuseChecking()?"正在检测，请暂时不要触屏…":Config.reuseStatus(this);
    if(!android.text.TextUtils.equals(reuseStatus.getText(),check)){scrolls[SOUND].preserveForStatusUpdate();reuseStatus.setText(check);}
@@ -78,7 +95,7 @@ public final class MainActivity extends Activity {
  private void buildHome(){
   createPage(HOME);header();
   String[] titles={"01  ·  连接小琴","02  ·  MIDI 文件","03  ·  调音与声音","04  ·  设置","05 + 06  ·  音色与试弹"};
-  String[] details={"选择键盘，启动后台音源","导入乐谱、试听与自动演奏","移调、音量、音频缓冲","无障碍、校准、悬浮球与游戏声音","管理采样，试弹小琴键"};
+  String[] details={"选择键盘，启动后台音源","导入乐谱、试听与自动演奏","移调、音量、音频缓冲","无障碍、校准、诊断日志与游戏声音","管理采样，试弹小琴键"};
   int columns=pageWidth>=dp(520)?2:1;
   for(int i=0;i<titles.length;i+=columns){LinearLayout row=new LinearLayout(this);
    for(int j=i;j<Math.min(titles.length,i+columns);j++){
@@ -87,7 +104,7 @@ public final class MainActivity extends Activity {
     LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-2,1);lp.setMargins(0,0,j==i&&i+1<titles.length&&columns==2?dp(10):0,dp(10));row.addView(b,lp);
    }page.addView(row);
   }
-  section("✿  演奏状态","USB MIDI / MIDI 文件 → 本地音源 + 原琴");statusBox(HOME);
+  section("✿  演奏状态","USB / 蓝牙 MIDI / MIDI 文件 → 本地音源 + 原琴");statusBox(HOME);
  }
  private void mountPages(){
   FrameLayout root=new FrameLayout(this);root.setBackgroundColor(GardenStyle.BACKGROUND);
@@ -98,7 +115,7 @@ public final class MainActivity extends Activity {
   LinearLayout bar=new LinearLayout(this);bar.setGravity(Gravity.CENTER_VERTICAL);bar.setPadding(dp(14),dp(8),dp(14),dp(8));paper.addView(bar);
   backButton=new Button(this);GardenStyle.button(backButton,0);backButton.setText("‹ 首页");backButton.setTextSize(13);backButton.setOnClickListener(v->showPage(HOME));LinearLayout.LayoutParams backLp=new LinearLayout.LayoutParams(dp(84),dp(44));backLp.setMargins(0,0,dp(12),0);bar.addView(backButton,backLp);
   pageTitle=text(PAGE_TITLES[HOME],18,GardenStyle.INK);pageTitle.setTypeface(android.graphics.Typeface.DEFAULT,android.graphics.Typeface.BOLD);bar.addView(pageTitle,new LinearLayout.LayoutParams(0,-2,1));
-  TextView version=text("v0.18",12,GardenStyle.GREEN);version.setPadding(dp(8),dp(6),dp(8),dp(6));bar.addView(version);
+  TextView version=text("v0.20",12,GardenStyle.GREEN);version.setPadding(dp(8),dp(6),dp(8),dp(6));bar.addView(version);
   View line=new View(this);line.setBackgroundColor(0xffe8eee2);paper.addView(line,new LinearLayout.LayoutParams(-1,dp(1)));
   pages=new ViewFlipper(this);pages.setAnimateFirstView(false);paper.addView(pages,new LinearLayout.LayoutParams(-1,0,1));setContentView(root);
  }
@@ -135,7 +152,42 @@ public final class MainActivity extends Activity {
    try{startForegroundService(i);}catch(Exception e){notifyUser("启动失败："+e.getMessage());}
   });
   button("停止音源和映射",()->{stopService(new Intent(this,BridgeService.class));TouchService t=TouchService.instance;if(t!=null)t.setArmed(false);});
-  section("后台音源状态","这里会显示连接结果和实际音频缓冲");statusBox(CONNECTION);
+  section("蓝牙 MIDI","扫描电子琴并连接；连接后可切换到原神继续演奏");
+  label("先关闭 MIDI 检测程序的连接，并断开另一台手机上的琴连接。蓝牙音箱配对与蓝牙 MIDI 是两条连接；请在这里扫描连接。只支持 BLE MIDI，普通蓝牙音箱不会产生音符。");
+  bleStatus=text("尚未扫描",13,GardenStyle.MUTED);content.addView(bleStatus);
+  bleDevices=new Spinner(this);content.addView(bleDevices);
+  bleDevices.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,new String[]{"先扫描蓝牙设备"}));
+  bleScanner=new BleMidiScanner(this,(entries,status)->{
+   int old=bleDevices.getSelectedItemPosition();String address=old>=0&&old<bleEntries.size()?bleEntries.get(old).address:null;
+   bleEntries.clear();bleEntries.addAll(entries);ArrayList<String> labels=new ArrayList<>();int selected=0;
+   for(int n=0;n<entries.size();n++){labels.add(entries.get(n).label());if(entries.get(n).address.equals(address))selected=n;}
+   if(labels.isEmpty())labels.add("未发现设备；请开启琴的蓝牙 MIDI");
+   bleDevices.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,labels));bleDevices.setSelection(selected);bleStatus.setText(status);
+  });
+  button("扫描蓝牙 MIDI（12 秒）",this::scanBluetooth);
+  button("连接选中的蓝牙 MIDI",()->{
+   int selected=bleDevices.getSelectedItemPosition();if(selected<0||selected>=bleEntries.size()){notifyUser("请先扫描并选择电子琴");return;}
+   if(!bluetoothPermissionsGranted()){notifyUser("请先点扫描并允许附近设备权限");return;}
+   if(!saveSettings())return;bleScanner.pause();
+   Intent i=new Intent(this,BridgeService.class).setAction("connect_ble").putExtra("bluetooth_address",bleEntries.get(selected).address);
+   try{startForegroundService(i);}catch(Exception e){notifyUser("连接失败："+e.getMessage());}
+  });
+  button("断开 MIDI 输入（保留本地音源）",()->{bleScanner.pause();if(BridgeService.instance!=null)startService(new Intent(this,BridgeService.class).setAction("disconnect_input"));});
+  section("后台音源状态","这里会显示 USB / 蓝牙连接结果和实际音频缓冲");statusBox(CONNECTION);
+ }
+ private boolean bluetoothPermissionsGranted(){
+  if(Build.VERSION.SDK_INT>=31)return checkSelfPermission("android.permission.BLUETOOTH_SCAN")==android.content.pm.PackageManager.PERMISSION_GRANTED&&checkSelfPermission("android.permission.BLUETOOTH_CONNECT")==android.content.pm.PackageManager.PERMISSION_GRANTED;
+  return checkSelfPermission("android.permission.ACCESS_FINE_LOCATION")==android.content.pm.PackageManager.PERMISSION_GRANTED;
+ }
+ private void scanBluetooth(){
+  if(!bluetoothPermissionsGranted()){
+   requestPermissions(Build.VERSION.SDK_INT>=31?new String[]{"android.permission.BLUETOOTH_SCAN","android.permission.BLUETOOTH_CONNECT"}:new String[]{"android.permission.ACCESS_FINE_LOCATION"},BLE_PERMISSIONS);return;
+  }
+  bleScanner.start();
+ }
+ @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results){
+  super.onRequestPermissionsResult(request,permissions,results);
+  if(request==BLE_PERMISSIONS){if(bluetoothPermissionsGranted())bleScanner.start();else{bleStatus.setText("蓝牙权限未授权；请在系统的应用权限中允许附近设备后重试");notifyUser("需要蓝牙扫描与连接权限");}}
  }
  private void buildMidiFile(){createPage(MIDI_FILE);
   section("02  ·  乐谱小匣子","导入 MIDI，试听或让原琴自动演奏");
@@ -173,13 +225,13 @@ public final class MainActivity extends Activity {
   fold=new CheckBox(this);fold.setText("将超出范围的音按八度折回（仍不映射半音）");fold.setChecked(Config.prefs(this).getBoolean("fold",false));content.addView(fold);
   liveHold=new CheckBox(this);liveHold.setText("实时键盘：按下保持触控，松开释放（默认开启）");liveHold.setChecked(Config.prefs(this).getBoolean("live_hold",true));content.addView(liveHold);
   label("支持多个键分别保持，最多10个不同琴键。超出时仅忽略多出的键，映射继续；松开后重新按即可。本地采样仍照常播放。折回到同一琴键的音，全部松开才释放。延音踏板只影响本地音源；游戏触控跟随手指松键。取消勾选可恢复24ms短点按，修改后点保存设置。长按能否持续发声由游戏乐器决定，采样不会被自动拉长。");
-  liveReuse=new CheckBox(this);liveReuse.setText("长按时复用触点（避免保持音重新起音）");liveReuse.setChecked(Config.prefs(this).getBoolean("live_reuse",true));content.addView(liveReuse);
+  liveReuse=new CheckBox(this);liveReuse.setText("长按时优先复用触点（检测通过后生效）");liveReuse.setChecked(Config.prefs(this).getBoolean("live_reuse",true));content.addView(liveReuse);
   reuseStatus=text(Config.reuseStatus(this),13,GardenStyle.GREEN);reuseStatus.setPadding(0,dp(8),0,dp(6));content.addView(reuseStatus);lastReuseCheck=Config.prefs(this).getLong("live_reuse_checked",0);
   button("检测并启用触点复用（约3秒）",()->{
    if(!saveSettings())return;TouchService service=TouchService.instance;if(service==null){notifyUser("先到04 · 设置，开启系统无障碍服务");return;}
    android.view.inputmethod.InputMethodManager keyboard=(android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);if(keyboard!=null)keyboard.hideSoftInputFromWindow(scrolls[SOUND].getWindowToken(),0);service.testTouchReuse();
   });
-  label("先开启无障碍，再点上面的检测按钮；检测时暂时不要触屏。通过后会自动启用实时长按和触点复用，回到原神重新开启映射即可。检测不需要连接键盘，也不需要重新校准。系统更新后需重新检测。");
+  label("未检测可直接开启映射，使用兼容长按。要复用触点，先开启无障碍，再点上面的检测按钮；检测时暂时不要触屏。通过后会自动启用实时长按和触点复用，回到原神重新开启映射即可。检测不需要连接键盘，也不需要重新校准。系统更新后需重新检测。");
   label("触点复用是实验功能，实际琴声仍需在原神验证。取消“复用触点”可使用旧兼容长按：编号用尽时会松开再重接，保持音可能重新响一次。取消“按下保持触控”则使用短点按。更改选项后点保存设置，再重新开启映射。");
   oneShot=new CheckBox(this);oneShot.setText("采样自然衰减（推荐：松键不截断琴声）");oneShot.setChecked(Config.prefs(this).getBoolean("one_shot",true));content.addView(oneShot);
   label("本地音源音量");volume=new SeekBar(this);volume.setMax(100);volume.setProgress((int)(Config.prefs(this).getFloat("volume",0.65f)*100));content.addView(volume);
@@ -195,6 +247,15 @@ public final class MainActivity extends Activity {
   section("04  ·  设置","校准琴键、悬浮球与游戏声音");button("打开系统无障碍设置",()->startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
   label("若提示未识别为原神：先在游戏里点悬浮球菜单“诊断/绑定”，检查检测包名，再确认绑定。切离游戏后映射会自动关闭，回来要重新开启。\n启用“原琴 MIDI 双路桥”后出现可拖动的小悬浮球。点球展开菜单，拖动调整位置；位置会记住。拖动或打开菜单会暂停游戏触控，继续演奏需重新开启映射或继续文件。打开原神风物之诗琴界面，在悬浮球菜单点“3点校准”。推荐点 C3→B3→C5，或选快速 C3→D3→C4。预览21键的位置后保存，再点开启映射。屏幕分辨率或界面布局改变后需重新校准。");
   button("重置游戏触控（暂停映射后重新松键）",()->{TouchService t=TouchService.instance;if(t!=null)t.resetTouch();else notifyUser("先开启无障碍服务");});
+  section("诊断日志","映射没反应时，先在游戏里点「开启映射」，弹几个白键，再来这里分享 TXT。");
+  logStatus=text(BridgeLog.LOG.display(),13,GardenStyle.INK);
+  logStatus.setPadding(dp(12),dp(10),dp(12),dp(10));logStatus.setBackground(GardenStyle.shape(this,0xfff1f6ed,0,14));content.addView(logStatus);
+  label("打开悬浮球或离开游戏会暂停映射。上方保留最近一次结果，系统完成不代表游戏一定响。");
+  button("分享诊断日志（TXT）",()->LogActions.share(this));
+  button("另存诊断日志到文件",()->LogActions.pick(this));
+  label("日志自动保存在本机，只保留近期记录。包含机型、系统版本、连接、校准和触控统计，不含截图、音符内容、蓝牙地址或其他应用名。仅在你选择分享或另存时导出。");
+  button("清空本机日志",()->new AlertDialog.Builder(this).setTitle("清空本机日志？").setMessage("将清除近期记录和本机分享缓存。之后会继续记录新事件，已另存的文件保留。").setNegativeButton("取消",null).setPositiveButton("清空",(d,w)->LogActions.clear(this)).show());
+  section("外观与快捷操作","花园背景、游戏音量和绑定设置");
   label("花园背景");CheckBox motion=new CheckBox(this);motion.setText("动态背景（花瓣、四叶草与闪光）");motion.setChecked(Config.prefs(this).getBoolean("garden_motion",true));content.addView(motion);
   motion.setOnCheckedChangeListener((v,checked)->{Config.prefs(this).edit().putBoolean("garden_motion",checked).apply();gardenBackground.setAnimationEnabled(checked);});
   label("背景轻微摇摆，图片四叶草和花瓣缓慢飘落；浅黄绿圆光点与暖黄色星光分别渐亮、渐暗、熄灭，起点随机错开，中间由白色页面遮住。动画只在应用前台播放，切回游戏就暂停。关闭此选项可恢复静态背景，立即生效。");
@@ -203,9 +264,16 @@ public final class MainActivity extends Activity {
   button("清除已录游戏静音操作",()->{Config.prefs(this).edit().remove("game_mute_steps").apply();notifyUser("已清除；返回原神琴界面，点游戏静音重新录制");});
   button("清除已录游戏开声操作",()->{Config.prefs(this).edit().remove("game_sound_on_steps").apply();notifyUser("已清除；返回原神琴界面，点游戏开声重新录制");});
   label("覆盖更新与无障碍");
-  label("0.18与0.2–0.17使用同一签名和包名，直接覆盖安装，不要先卸载。通常会保留采样、校准、静音录制和无障碍开关；若鸿蒙重置了开关仍需手动开启。应用不能替你自动授予无障碍权限。");
-  label("原神包名（默认支持官服国服/国际服；渠道服或云版在此填实际包名）");customPackage=new EditText(this);customPackage.setSingleLine();customPackage.setText(Config.prefs(this).getString("package",""));content.addView(customPackage);
-  button("保存设置",()->{if(saveSettings())notifyUser("已保存");});
+  label("0.20与0.2–0.19使用同一签名和包名，直接覆盖安装，不要先卸载。通常会保留采样、校准、静音录制和无障碍开关；若鸿蒙重置了开关仍需手动开启。应用不能替你自动授予无障碍权限。");
+  label("原神包名（默认支持官服国服/国际服；渠道服或云版在此填实际包名）");customPackage=new EditText(this);customPackage.setSingleLine();syncBinding();content.addView(customPackage);
+  button("保存设置",()->{
+   syncBinding();
+   if(!saveSettings())return;
+   shownBinding=customPackage.getText().toString().trim();
+   Config.prefs(this).edit().putString("package",shownBinding).apply();
+   BridgeLog.LOG.event("保存绑定 "+(shownBinding.isEmpty()?"默认":BridgeLog.packageTag(shownBinding,shownBinding)));
+   notifyUser("已保存");
+  });
  }
  private void buildSamples(){createPage(SAMPLES);
   section("音色收藏夹","已内置 HarmonicKey 的 21 个琴键采样");
@@ -219,7 +287,7 @@ public final class MainActivity extends Activity {
   label("使用提示：听本地采样时可用“游戏静音”；想听原神琴声时用“游戏开声”。保留系统媒体音量，先用扬声器或有线耳机。华为应用启动管理中允许本应用后台活动。若切回原神后音源被静音，可能是音频焦点或后台限制；本版本尚未在华为真机验证。");
  }
  private boolean saveSettings(){
-  try {int n=Integer.parseInt(transpose.getText().toString().trim());if(n<-24 || n>24)throw new IllegalArgumentException();Config.prefs(this).edit().putInt("transpose",n).putBoolean("fold",fold.isChecked()).putBoolean("live_hold",liveHold.isChecked()).putBoolean("live_reuse",liveReuse.isChecked()).putBoolean("one_shot",oneShot.isChecked()).putString("package",customPackage.getText().toString().trim()).putFloat("volume",volume.getProgress()/100f).putInt("audio_profile",Math.max(0,audioProfile.getSelectedItemPosition())).apply();BridgeService b=BridgeService.instance;if(b!=null)b.refreshConfig();return true;}
+  try {int n=Integer.parseInt(transpose.getText().toString().trim());if(n<-24 || n>24)throw new IllegalArgumentException();Config.prefs(this).edit().putInt("transpose",n).putBoolean("fold",fold.isChecked()).putBoolean("live_hold",liveHold.isChecked()).putBoolean("live_reuse",liveReuse.isChecked()).putBoolean("one_shot",oneShot.isChecked()).putFloat("volume",volume.getProgress()/100f).putInt("audio_profile",Math.max(0,audioProfile.getSelectedItemPosition())).apply();BridgeService b=BridgeService.instance;if(b!=null)b.refreshConfig();return true;}
   catch(Exception e){notifyUser("移调请填 -24 到 +24 的整数");return false;}
  }
  private void refreshDevices() {
@@ -263,7 +331,7 @@ public final class MainActivity extends Activity {
    main.post(()->{midiImporting=false;Config.prefs(this).edit().putString("midi_name",title).remove("midi_tracks").apply();BridgeService b=BridgeService.instance;if(b!=null&&b.filePlayer!=null)b.filePlayer.load();else ensureFileService();notifyUser("已导入："+parsed.notes.size()+"音 / "+parsed.trackNames.length+"轨");});
   }catch(Exception e){temp.delete();main.post(()->{midiImporting=false;notifyUser("MIDI 导入失败："+e.getMessage());});}},"MidiImport").start();
  }
- @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(result!=RESULT_OK||data==null||data.getData()==null)return;final Uri uri=data.getData();if(request==43){importMidi(uri);return;}if(request!=42)return;final int note=importNote;
+ @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(result!=RESULT_OK||data==null||data.getData()==null)return;final Uri uri=data.getData();if(request==LogActions.SAVE_TXT){LogActions.save(this,uri);return;}if(request==43){importMidi(uri);return;}if(request!=42)return;final int note=importNote;
   new Thread(()->{
    File temp=new File(getFilesDir(),"import_"+note+".tmp");
    try {
@@ -273,9 +341,12 @@ public final class MainActivity extends Activity {
    }catch(Exception e){temp.delete();main.post(()->notifyUser("导入失败："+e.getMessage()));}
   },"WavImport").start();
  }
- @Override protected void onSaveInstanceState(Bundle state){state.putInt("page",currentPage);state.putInt("import_note",importNote);super.onSaveInstanceState(state);}
+ @Override protected void onSaveInstanceState(Bundle state){state.putString("binding_at_edit",shownBinding);state.putInt("page",currentPage);state.putInt("import_note",importNote);super.onSaveInstanceState(state);}
+ @Override protected void onRestoreInstanceState(Bundle state){
+  super.onRestoreInstanceState(state);shownBinding=state.getString("binding_at_edit",shownBinding);syncBinding();
+ }
  @Override public void onBackPressed(){TouchService service=TouchService.instance;if(service!=null&&service.reuseChecking()){service.cancelReuseTest();return;}if(currentPage!=HOME){showPage(HOME);return;}super.onBackPressed();}
- @Override protected void onResume(){super.onResume();gardenBackground.setForeground(true);main.removeCallbacks(poll);main.post(poll);}
- @Override protected void onPause(){TouchService service=TouchService.instance;if(service!=null&&service.reuseChecking())service.cancelReuseTest();gardenBackground.setForeground(false);main.removeCallbacks(poll);releaseTestKeys();super.onPause();}
- @Override protected void onDestroy(){if(gardenBackground!=null)gardenBackground.setForeground(false);main.removeCallbacksAndMessages(null);super.onDestroy();}
+ @Override protected void onResume(){super.onResume();syncBinding();BridgeLog.LOG.event("回到应用 无障碍="+(TouchService.instance!=null)+" 音源服务="+(BridgeService.instance!=null));gardenBackground.setForeground(true);main.removeCallbacks(poll);main.post(poll);}
+ @Override protected void onPause(){BridgeLog.LOG.event("应用退到后台");if(bleScanner!=null)bleScanner.pause();TouchService service=TouchService.instance;if(service!=null&&service.reuseChecking())service.cancelReuseTest();gardenBackground.setForeground(false);main.removeCallbacks(poll);releaseTestKeys();super.onPause();}
+ @Override protected void onDestroy(){if(bleScanner!=null)bleScanner.close();if(gardenBackground!=null)gardenBackground.setForeground(false);main.removeCallbacksAndMessages(null);super.onDestroy();}
 }
